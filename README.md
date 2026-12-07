@@ -58,7 +58,21 @@ pip install -e .
 
 ## One-Time Setup (2 minutes)
 
-1. **Save your RunPod API key** (from <https://console.runpod.io/user/settings>) in `~/.env.runpod` or `./.env.runpod`:
+1. **Create a scoped RunPod API key** at <https://console.runpod.io/user/settings> with the following permissions *(RunPod does not allow changing scopes after a key is created)*:
+
+   **Developer API (REST):**
+   | Scope | Permissions | Why it's needed |
+   | --- | --- | --- |
+   | **Pods** | Read, Write | Create, inspect, stop, and terminate pods |
+   | **Volumes** | Read, Write | Attach/manage Network Volumes |
+   | **Templates** | Read | Resolve `--template-id` |
+   | **Authentication** | Read, Write | Register and verify SSH public keys (`runpodctl ssh`) |
+   | **Catalog** | Read | Query live GPU stock, pricing, and data centers (`runpod-burst gpus`) |
+
+   **GraphQL API (`api.runpod.io/graphql`):** **Read / Write** *(required by `runpodctl`)*  
+   **Serverless endpoints (`api.runpod.ai`):** None needed *(leave all other scopes unchecked)*
+
+   Save the key in `~/.env.runpod` or `./.env.runpod`:
    ```bash
    echo 'RUNPOD_API_KEY=rpa_YOUR_KEY_HERE' > ~/.env.runpod
    chmod 600 ~/.env.runpod
