@@ -1,0 +1,11 @@
+# Sequential resumable job queue (requires PyYAML on the pod, or use examples/queue.json for zero deps)
+jobs:
+  - name: stage1_pretrain
+    cmd: python3 train.py --epochs 20 --out outputs/stage1
+    artifact_glob: outputs/stage1/*.pt
+
+  - name: stage2_finetune
+    from_job: stage1_pretrain
+    cmd: python3 train.py --epochs 10 --init "$PREV_ARTIFACT" --out outputs/stage2
+    artifact_glob: outputs/stage2/*.onnx
+    post_cmd: echo "Exported final artifact: $JOB_ARTIFACT"

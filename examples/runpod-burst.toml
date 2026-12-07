@@ -1,0 +1,45 @@
+# Example runpod-burst project configuration
+# Copy to your project root as `runpod-burst.toml` (or run `runpod-burst init`).
+
+[pod]
+gpu_id = "NVIDIA GeForce RTX 5090"
+gpu_count = 1
+image = "runpod/pytorch:1.0.3-cu1281-torch291-ubuntu2404"
+min_cuda_version = "12.8"
+cloud_type = "SECURE"
+volume_gb = 40
+container_disk_gb = 30
+pod_name_prefix = "my-train"
+# Optional: attach a RunPod Network Volume so uv/pip/HF caches survive across pods
+# network_volume_id = "vol_xxxxxxxx"
+# data_center_id = "US-TX-3"
+
+[sync]
+paths = ["."]
+excludes = [
+  ".git/",
+  ".venv/",
+  "**/__pycache__/",
+  "**/.pytest_cache/",
+  ".env",
+  ".env.*",
+  "*.pt",
+  "*.pth",
+  "*.ckpt",
+  "*.mp4",
+  "runpod_results/",
+]
+
+[remote]
+workspace = "/workspace"
+project_dir = "/workspace/project"
+results_dir = "/workspace/runpod_results"
+bootstrap_cmd = "pip install -r requirements.txt"
+env = { PYTHONUNBUFFERED = "1" }
+
+[pull]
+paths = [
+  { remote = "outputs/", local = "outputs/" },
+]
+excludes = ["*.tmp"]
+local_results_dir = "runpod_results"
