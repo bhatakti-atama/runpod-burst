@@ -1,10 +1,13 @@
-"""Unit tests for runpod-burst."""
+"""Unit and integration tests for runpod-burst."""
 
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +15,7 @@ from runpod_burst import cli, config, queue_runner
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKER_SH = REPO_ROOT / "src" / "runpod_burst" / "assets" / "worker.sh"
+QUEUE_RUNNER = REPO_ROOT / "src" / "runpod_burst" / "queue_runner.py"
 
 
 def test_worker_bash_syntax():
@@ -222,3 +226,182 @@ def test_queue_runner_stops_on_failure(tmp_path: Path):
     data = json.loads(manifest.read_text(encoding="utf-8"))
     assert len(data["jobs"]) == 1
     assert data["jobs"][0]["status"] == "failed"
+
+
+# ---------------------------------------------------------------------------
+# Real worker.sh execution tests (local temp workspace + stubbed runpodctl)
+# ---------------------------------------------------------------------------
+def _make_stub_runpodctl(bin_dir: Path, log_file: Path) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    stub = bin_dir / "runpodctl"
+    stub.write_text(
+        f"#!/usr/bin/env bash\necho \"$*\" >> {log_file}\nexit 0\n",
+        encoding="utf-8",
+    )
+    stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+
+
+def test_worker_sh_success_bootstrap_and_auto_stop(tmp_path: Path):
+    ws = tmp_path / "workspace"
+    proj = ws / "project"
+    results_root = ws / "runpod_results"
+    runner_dir = ws / ".runpod-burst"
+    proj.mkdir(parents=True)
+    runner_dir.mkdir(parents=True)
+    (runner_dir / "queue_runner.py").write_text(QUEUE_RUNNER.read_text(encoding="utf-8"), encoding="utf-8")
+
+    stub_bin = tmp_path / "bin"
+    rp_log = tmp_path / "runpodctl.log"
+    _make_stub_runpodctl(stub_bin, rp_log)
+
+    env = os.environ.copy()
+    env["HOME"] = str(tmp_path)
+    env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+    env["RUNPOD_POD_ID"] = "pod_test_123"
+
+    proc = subprocess.run(
+        [
+            "bash", str(WORKER_SH),
+            "--workspace", str(ws),
+            "--project-dir", str(proj),
+            "--results-root", str(results_root),
+            "--runner-dir", str(runner_dir),
+            "--batch-id", "b01",
+            "--bootstrap-cmd", "echo bootstrapped > .boot",
+            "--cmd", "test -f .boot && mkdir -p out && echo ok > out/model.onnx",
+            "--job-name", "smoke",
+            "--artifact-glob", "out/*.onnx",
+            "--auto-stop",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (results_root / "b01" / "STATUS").read_text(encoding="utf-8").strip() == "SUCCESS"
+    manifest = json.loads((results_root / "b01" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["jobs"][0]["name"] == "smoke"
+    assert manifest["jobs"][0]["artifact"].endswith("model.onnx")
+    assert "pod stop pod_test_123" in rp_log.read_text(encoding="utf-8")
+
+
+def test_worker_sh_failure_records_status_and_auto_stops(tmp_path: Path):
+    ws = tmp_path / "workspace"
+    proj = ws / "project"
+    results_root = ws / "runpod_results"
+    runner_dir = ws / ".runpod-burst"
+    proj.mkdir(parents=True)
+    runner_dir.mkdir(parents=True)
+    (runner_dir / "queue_runner.py").write_text(QUEUE_RUNNER.read_text(encoding="utf-8"), encoding="utf-8")
+
+    stub_bin = tmp_path / "bin"
+    rp_log = tmp_path / "runpodctl.log"
+    _make_stub_runpodctl(stub_bin, rp_log)
+
+    env = os.environ.copy()
+    env["HOME"] = str(tmp_path)
+    env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+    env["RUNPOD_POD_ID"] = "pod_fail_456"
+
+    proc = subprocess.run(
+        [
+            "bash", str(WORKER_SH),
+            "--workspace", str(ws),
+            "--project-dir", str(proj),
+            "--results-root", str(results_root),
+            "--runner-dir", str(runner_dir),
+            "--batch-id", "b02",
+            "--cmd", "exit 42",
+            "--auto-stop",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 42
+    assert (results_root / "b02" / "STATUS").read_text(encoding="utf-8").strip() == "FAILED:42"
+    assert "pod stop pod_fail_456" in rp_log.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Mocked full CLI lifecycle tests (run, failure downgrade, detach, attach)
+# ---------------------------------------------------------------------------
+def test_cmd_run_full_lifecycle_success_and_failure_downgrade(tmp_path: Path, monkeypatch):
+    cfg_file = tmp_path / "runpod-burst.toml"
+    cfg_file.write_text(config.STARTER_CONFIG_TOML, encoding="utf-8")
+
+    actions: list[list[str]] = []
+
+    def fake_run_runpodctl(rp_args, _env, expect_json=True):
+        actions.append(rp_args)
+        if rp_args[:2] == ["pod", "create"]:
+            return {"id": "pod_mock_1"}
+        return ""
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _name: "/usr/bin/runpodctl")
+    monkeypatch.setattr(cli, "run_runpodctl", fake_run_runpodctl)
+    monkeypatch.setattr(cli, "get_ssh_target", lambda *_a, **_kw: cli.SshTarget("1.2.3.4", 22022))
+    monkeypatch.setattr(cli, "sync_project_to_pod", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli.subprocess, "run", lambda *_a, **_kw: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(cli, "pull_results_from_pod", lambda *_a, **_kw: tmp_path / "runpod_results" / "b1")
+
+    # 1. Success -> terminates pod (--on-finish terminate)
+    monkeypatch.setattr(cli, "wait_and_stream", lambda *_a, **_kw: "SUCCESS")
+    rc = cli.main(["-c", str(cfg_file), "run", "--cmd", "echo hi", "--batch-id", "b1"])
+    assert rc == 0
+    assert ["pod", "delete", "pod_mock_1"] in actions
+
+    # 2. Failure -> downgrades terminate to stop so logs remain inspectable
+    actions.clear()
+    monkeypatch.setattr(cli, "wait_and_stream", lambda *_a, **_kw: "FAILED:1")
+    rc_fail = cli.main(["-c", str(cfg_file), "run", "--cmd", "exit 1", "--batch-id", "b2"])
+    assert rc_fail == 1
+    assert ["pod", "stop", "pod_mock_1"] in actions
+    assert ["pod", "delete", "pod_mock_1"] not in actions
+
+    # 3. Detached / unexpected SSH drop -> leaves pod untouched
+    actions.clear()
+    monkeypatch.setattr(cli, "wait_and_stream", lambda *_a, **_kw: "UNKNOWN")
+    rc_unk = cli.main(["-c", str(cfg_file), "run", "--cmd", "sleep 10", "--batch-id", "b3"])
+    assert rc_unk == 0
+    assert all(a[:2] != ["pod", "delete"] and a[:2] != ["pod", "stop"] for a in actions)
+
+    # 4. Pre-worker sync failure on a newly created pod -> stops pod to prevent idle billing
+    actions.clear()
+    monkeypatch.setattr(cli, "sync_project_to_pod", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("sync boom")))
+    with pytest.raises(RuntimeError, match="sync boom"):
+        cli.main(["-c", str(cfg_file), "run", "--cmd", "echo hi", "--batch-id", "b4"])
+    assert ["pod", "stop", "pod_mock_1"] in actions
+
+
+def test_wait_and_stream_parses_final_status_and_handles_ctrl_c(monkeypatch):
+    target = cli.SshTarget("1.2.3.4", 22022)
+    cfg = config.BurstConfig()
+
+    class FakeProc:
+        def __init__(self, lines):
+            self.stdout = iter(lines)
+            self.terminated = False
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(
+        cli.subprocess,
+        "Popen",
+        lambda *_a, **_kw: FakeProc(["line 1\n", "__FINAL_STATUS__:SUCCESS\n", "ignored\n"]),
+    )
+    assert cli.wait_and_stream(target, cfg, "pod1", "b1") == "SUCCESS"
+
+    def interrupt_gen():
+        yield "running...\n"
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *_a, **_kw: FakeProc(interrupt_gen()))
+    assert cli.wait_and_stream(target, cfg, "pod1", "b1") == "DETACHED"

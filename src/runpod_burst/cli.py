@@ -325,7 +325,10 @@ def sync_project_to_pod(
     """Rsync configured project paths and the internal runner scripts to the pod."""
     runner_dir = f"{cfg.workspace}/.runpod-burst"
     mkdir_cmd = target.ssh_base() + [
-        f"mkdir -p {shlex.quote(cfg.project_dir)} {shlex.quote(cfg.results_dir)} {shlex.quote(runner_dir)}"
+        f"mkdir -p {shlex.quote(cfg.project_dir)} {shlex.quote(cfg.results_dir)} {shlex.quote(runner_dir)} && "
+        "(command -v rsync >/dev/null 2>&1 || "
+        "(command -v apt-get >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
+        "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rsync))"
     ]
     rsync_cmd = ["rsync", "-az", "--no-o", "--no-g", "--delete", "-e", target.rsync_ssh_cmd()]
     for ex in cfg.sync_excludes:
@@ -713,6 +716,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not shutil.which("runpodctl"):
         raise SystemExit("runpodctl not found. Run `runpod-burst setup` first.")
 
+    created_new_pod = False
     if args.pod_id:
         pod_id = args.pod_id
         print(f"[runpod-burst] Reusing existing pod {pod_id}...")
@@ -722,34 +726,47 @@ def cmd_run(args: argparse.Namespace) -> int:
         pod_id = created.get("id") or created.get("podId")
         if not pod_id:
             raise RuntimeError(f"Pod creation did not return an id: {json.dumps(created)[:400]}")
+        created_new_pod = True
         print(f"[runpod-burst] Pod {pod_id} created; waiting for SSH readiness...")
 
-    target = get_ssh_target(
-        pod_id,
-        env,
-        key_override=args.ssh_key,
-        wait_timeout_sec=args.ssh_wait_timeout,
-    )
-    print(f"[runpod-burst] SSH target: {target.user}@{target.host}:{target.port}")
+    try:
+        target = get_ssh_target(
+            pod_id,
+            env,
+            key_override=args.ssh_key,
+            wait_timeout_sec=args.ssh_wait_timeout,
+        )
+        print(f"[runpod-burst] SSH target: {target.user}@{target.host}:{target.port}")
 
-    print("[runpod-burst] Syncing project to pod...")
-    sync_project_to_pod(target, project_root, cfg)
-    if args.queue and remote_queue_path:
-        print(f"[runpod-burst] Uploading queue manifest: {args.queue}")
-        upload_file_to_pod(target, Path(args.queue), remote_queue_path)
+        print("[runpod-burst] Syncing project to pod...")
+        sync_project_to_pod(target, project_root, cfg)
+        if args.queue and remote_queue_path:
+            print(f"[runpod-burst] Uploading queue manifest: {args.queue}")
+            upload_file_to_pod(target, Path(args.queue), remote_queue_path)
 
-    remote_log_dir = f"{cfg.results_dir}/{batch_id}"
-    remote_log = f"{remote_log_dir}/worker.log"
-    runner_dir = f"{cfg.workspace}/.runpod-burst"
-    launch_cmd = (
-        f"set -e; "
-        f"mkdir -p {shlex.quote(remote_log_dir)}; "
-        f"chmod +x {shlex.quote(runner_dir)}/worker.sh; "
-        f"nohup setsid bash -lc {shlex.quote(worker_cmd)} > {shlex.quote(remote_log)} 2>&1 < /dev/null & "
-        f"echo STARTED_PID=$!"
-    )
-    print(f"[runpod-burst] Starting detached worker (batch={batch_id})...", flush=True)
-    subprocess.run(target.ssh_base() + [launch_cmd], check=True)
+        remote_log_dir = f"{cfg.results_dir}/{batch_id}"
+        remote_log = f"{remote_log_dir}/worker.log"
+        runner_dir = f"{cfg.workspace}/.runpod-burst"
+        launch_cmd = (
+            f"set -e; "
+            f"mkdir -p {shlex.quote(remote_log_dir)}; "
+            f"chmod +x {shlex.quote(runner_dir)}/worker.sh; "
+            f"nohup setsid bash -lc {shlex.quote(worker_cmd)} > {shlex.quote(remote_log)} 2>&1 < /dev/null & "
+            f"echo STARTED_PID=$!"
+        )
+        print(f"[runpod-burst] Starting detached worker (batch={batch_id})...", flush=True)
+        subprocess.run(target.ssh_base() + [launch_cmd], check=True)
+    except Exception:
+        if created_new_pod and args.on_finish != "keep":
+            print(
+                f"[runpod-burst] Setup failed before worker started; stopping newly created pod {pod_id} to prevent idle billing...",
+                file=sys.stderr,
+            )
+            try:
+                apply_on_finish(pod_id, "stop", env)
+            except Exception as cleanup_exc:
+                print(f"[runpod-burst] WARNING: failed to stop pod {pod_id}: {cleanup_exc}", file=sys.stderr)
+        raise
 
     if args.detach:
         print(f"[runpod-burst] Launched in detached mode on pod {pod_id}.")
