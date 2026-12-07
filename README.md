@@ -1,6 +1,6 @@
 # runpod-burst
 
-**Zero-dependency CLI to burst GPU training & compute jobs on ephemeral RunPod pods, pull your artifacts back, and auto-terminate so you pay \$0 for idle GPUs.**
+**Zero-dependency CLI to burst GPU training & compute jobs on ephemeral RunPod pods, pull your artifacts back, and auto-terminate so you pay $0 for idle GPUs.**
 
 No control-plane server. No Docker build step. No heavy multi-cloud daemon. Just Python 3.11+ stdlib + `runpodctl` + `ssh` + `rsync`.
 
@@ -229,6 +229,34 @@ runpod-burst run --queue examples/queue.json
 | `--on-finish keep` | — | Leaves pod running for interactive SSH inspection. |
 | `--pod-auto-stop-delay 180` | `180` (sec) | Pod-side `EXIT` trap fallback if local machine sleeps/disconnects (`-1` to disable). |
 | `--dry-run` | `false` | Prints every `runpodctl`, `ssh`, and `rsync` command without creating a pod. |
+
+---
+
+## Where It Fits (and Why Not SkyPilot?)
+
+`runpod-burst` intentionally targets a narrow sweet spot: **solo engineers, researchers, and small labs who already use RunPod and want a zero-dependency, single-command burst workflow**.
+
+| Tool | Best for | Trade-off |
+| --- | --- | --- |
+| [`runpodctl`](https://github.com/runpod/runpodctl) | Low-level pod, volume, and SSH CRUD | No code sync, detached runner, log streaming, artifact pull, or auto-terminate loop |
+| [`runpod-python` Flash](https://github.com/runpod/runpod-python) | Code-first `@app.task` / serverless Python functions | Decorator-first; awkward when you already have a normal repo, `uv`/conda env, and CLI scripts |
+| [`SkyPilot`](https://github.com/skypilot-org/skypilot) / [`dstack`](https://github.com/dstackai/dstack) | Multi-cloud teams, distributed multi-node clusters, managed spot recovery | Heavy dependency tree, local API server / control plane, and state DB overhead |
+| **`runpod-burst`** | **1-pod RunPod bursts & overnight queues with $0 idle billing** | **RunPod-only, single-pod sequential execution** |
+
+### Why we didn't use SkyPilot
+SkyPilot (`sky launch --down`) is great if you need multi-cloud failover, multi-node clusters, or managed spot jobs across AWS/GCP/RunPod. For a single-developer RunPod workflow, we skipped it because:
+- **Zero runtime dependencies & no control plane:** `runpod-burst` is ~1,000 lines of Python stdlib wrapping `runpodctl`, `ssh`, and `rsync` — nothing to run in the background, no state database, and no multi-cloud SDK stack to maintain.
+- **Direct, inspectable mechanics:** `--dry-run` prints the exact `runpodctl`, `ssh`, and `rsync` commands that will run. If anything goes wrong, you have a plain SSH target, `worker.log`, and `STATUS` file on `/workspace`.
+- **Dual cost-safety net:** Verified local `rsync` pull → `terminate` (downgrading to `stop` on failure) **plus** a pod-side `EXIT` trap that stops the pod if your laptop sleeps or loses internet.
+
+## Limitations
+
+- **RunPod-only:** Does not abstract AWS, GCP, Lambda, or Vast.ai.
+- **Single-pod, sequential queues:** Runs one pod per invocation and executes `--queue` jobs sequentially (no built-in multi-pod parallel fan-out or distributed multi-node orchestration).
+- **No automatic GPU/datacenter fallback:** If your requested `--gpu-id` has no stock, creation fails immediately rather than automatically failing over to another GPU class or cloud.
+- **No spot/preemption migration:** Uses on-demand pods; `.done` markers let you resume a queue on the same volume, but it does not automatically reprovision across pods on preemption.
+- **Requires direct SSH (`22/tcp`) + `rsync`:** Uses direct TCP SSH for fast `rsync` transfers (auto-installs `rsync` via `apt-get` on Debian/Ubuntu pods if missing).
+- **Coupled to `runpodctl` CLI:** Depends on `runpodctl` v3.1.1+ JSON output shapes (though `parse_ssh_info` supports multiple known response formats).
 
 ---
 
