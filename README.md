@@ -43,10 +43,10 @@ runpodctl version
 
 ```bash
 # With uv (recommended)
-uv tool install git+https://github.com/<your-user>/runpod-burst.git
+uv tool install git+https://github.com/bhatakti-atama/runpod-burst.git
 
 # Or with pipx / pip
-pipx install git+https://github.com/<your-user>/runpod-burst.git
+pipx install git+https://github.com/bhatakti-atama/runpod-burst.git
 
 # Or from a local clone
 pip install -e .
