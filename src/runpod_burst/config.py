@@ -180,7 +180,7 @@ def load_config(config_path: Path | None, project_root: Path) -> BurstConfig:
 
 STARTER_CONFIG_TOML = """\
 # runpod-burst project configuration
-# Docs: https://github.com/<your-user>/runpod-burst
+# Docs: https://github.com/bhatakti-atama/runpod-burst
 
 [pod]
 gpu_id = "NVIDIA GeForce RTX 5090"
